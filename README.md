@@ -303,19 +303,29 @@ binaries and container images.
 
 1. Open **Actions** in this repository.
 2. Select **Update Alloy to latest**.
-3. Select **Run workflow**, leave the upstream branch as `main`, and run it.
+3. Select **Run workflow**, leave `upstream_ref` as `latest` to resolve the latest
+   stable `vX.Y.Z` release tag (excluding pre-releases such as `-rc*`), or enter a
+   specific stable release tag (for example `v1.22.0`), and run it.
 
-The workflow merges the latest `grafana/alloy` source and runs race-enabled
-tests for the shared alert contract, all Alertmanager components, and the end-to-end
-heartbeat pipeline with Prometheus and Alertmanager. It validates the heartbeat rules
-with `promtool` before updating `main`. A merge conflict or failed check leaves
-`main` unchanged. The workflow summary records the upstream commit. The repository
-preserves its own workflows across upstream updates.
+The workflow validates that the selected `grafana/alloy` stable release tag exists
+(it does not track upstream `main` or pre-release tags), merges that release, and
+runs race-enabled tests for the shared alert contract, all Alertmanager components,
+and the end-to-end heartbeat pipeline with Prometheus and Alertmanager. It validates
+the heartbeat rules with `promtool` before updating `main`. A missing tag, merge
+conflict, or failed check leaves `main` unchanged. The workflow summary records both
+the resolved upstream release tag and its exact commit SHA. The repository preserves
+its own workflows across upstream updates.
 
 This update workflow deliberately doesn't perform a complete Alloy build: that
 can exhaust a standard GitHub-hosted runner. Use **Build custom release files**
 after updating to perform the complete build and download the resulting binary
 bundle and container image.
+
+> [!NOTE]
+> Grafana Alloy does not maintain an LTS release line. Because this fork pins to
+> stable upstream release tags rather than tracking upstream `main`, run this custom
+> build as a dedicated Alertmanager pipeline rather than as a general-purpose
+> metrics or logs fleet collector.
 
 ### Make the release files
 

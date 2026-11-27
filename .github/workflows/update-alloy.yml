@@ -3,10 +3,10 @@ name: Update Alloy to latest
 on:
   workflow_dispatch:
     inputs:
-      upstream_branch:
-        description: Grafana Alloy branch to merge
+      upstream_ref:
+        description: Stable Grafana Alloy release tag to merge (for example v1.22.0), or latest for the newest stable vX.Y.Z release
         required: true
-        default: main
+        default: latest
         type: string
 
 permissions:
@@ -21,34 +21,62 @@ jobs:
     name: Merge, test, and update
     runs-on: ubuntu-latest
     steps:
+      - name: Validate and resolve upstream release tag
+        id: resolve
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+
+          upstream_url="https://github.com/grafana/alloy.git"
+          ref="$UPSTREAM_REF"
+
+          if [[ -z "$ref" || "$ref" == "latest" ]]; then
+            tags_output="$(git ls-remote --tags --refs "$upstream_url" 'refs/tags/v*')"
+            resolved_tag="$(
+              printf '%s\n' "$tags_output" \
+                | awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ { sub(/^refs\/tags\//, "", $2); print $2 }' \
+                | LC_ALL=C sort -t. -k1.2,1n -k2,2n -k3,3n \
+                | awk '{ last = $0 } END { if (NR > 0) print last }'
+            )"
+            if [[ -z "$resolved_tag" ]]; then
+              echo "Error: Could not resolve a stable release tag (vX.Y.Z) from $upstream_url." >&2
+              exit 1
+            fi
+          else
+            if [[ ! "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Error: Invalid upstream_ref '$ref'. Expected 'latest' or a stable release tag matching vX.Y.Z (for example v1.22.0)." >&2
+              exit 1
+            fi
+            tag_check="$(git ls-remote --tags --refs "$upstream_url" "refs/tags/${ref}")"
+            if ! printf '%s\n' "$tag_check" | awk -v target="refs/tags/${ref}" '$2 == target { found = 1 } END { exit !found }'; then
+              echo "Error: Release tag '$ref' does not exist in $upstream_url." >&2
+              exit 1
+            fi
+            resolved_tag="$ref"
+          fi
+
+          echo "upstream_tag=$resolved_tag" >>"$GITHUB_OUTPUT"
+
       - name: Check out this repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
           ref: main
 
-      - name: Validate upstream branch input
-        env:
-          UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
-        run: |
-          if [[ ! "$UPSTREAM_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$UPSTREAM_BRANCH" == -* ]] || [[ "$UPSTREAM_BRANCH" == *..* ]]; then
-            echo "Invalid upstream branch: $UPSTREAM_BRANCH" >&2
-            exit 1
-          fi
-
-      - name: Fetch and integrate latest Grafana Alloy
+      - name: Fetch and integrate Grafana Alloy release
         id: merge
         env:
-          UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
+          UPSTREAM_TAG: ${{ steps.resolve.outputs.upstream_tag }}
         run: |
           set -euo pipefail
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch --no-tags https://github.com/grafana/alloy.git \
-            "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/grafana/${UPSTREAM_BRANCH}"
+            "+refs/tags/${UPSTREAM_TAG}:refs/remotes/grafana/tags/${UPSTREAM_TAG}"
 
-          upstream_sha="$(git rev-parse "refs/remotes/grafana/${UPSTREAM_BRANCH}")"
+          upstream_sha="$(git rev-parse "refs/remotes/grafana/tags/${UPSTREAM_TAG}^{commit}")"
           before_sha="$(git rev-parse HEAD)"
 
           if [[ ! -f .alloy-upstream-base ]]; then
@@ -66,13 +94,19 @@ jobs:
             exit 1
           fi
 
+          if [[ "$upstream_sha" != "$previous_upstream_sha" ]] && git merge-base --is-ancestor "$upstream_sha" "$previous_upstream_sha" 2>/dev/null; then
+            echo "Requested Grafana Alloy tag $UPSTREAM_TAG ($upstream_sha) is older than current upstream base $previous_upstream_sha; refusing to downgrade." >&2
+            exit 1
+          fi
+
           # Fast path while upstream still shares ancestry with this repository.
           if git merge-base --is-ancestor "$previous_upstream_sha" "$upstream_sha" 2>/dev/null; then
-            git merge --no-edit "$upstream_sha"
+            git merge --no-edit -m "chore(alloy): Merge Grafana Alloy ${UPSTREAM_TAG}" "$upstream_sha"
           else
-            # Grafana occasionally rewrites the upstream branch history. Reconstruct
-            # this repository as: latest upstream tree + our changes since the last
-            # recorded upstream base. This avoids an unsafe unrelated-history merge.
+            # Grafana occasionally rewrites upstream history or cuts patch releases on a
+            # separate release branch. Reconstruct this repository as: target upstream tree +
+            # our changes since the last recorded upstream base. This avoids an unsafe
+            # unrelated-history merge.
             git diff --binary "$previous_upstream_sha" "$before_sha" -- \
               . ':(exclude).github/workflows' ':(exclude).alloy-upstream-base' \
               > /tmp/alloy-custom.patch
@@ -81,7 +115,7 @@ jobs:
 
             if [[ -s /tmp/alloy-custom.patch ]]; then
               if ! git apply --3way --index /tmp/alloy-custom.patch; then
-                echo "Custom Alloy changes conflict with rewritten upstream history." >&2
+                echo "Custom Alloy changes conflict with upstream release $UPSTREAM_TAG." >&2
                 echo "Resolve the conflicts manually rather than forcing an unrelated-history merge." >&2
                 git status --short >&2 || true
                 exit 1
@@ -95,7 +129,7 @@ jobs:
             rm -rf .github/workflows
             git checkout "$before_sha" -- .github/workflows
             git add -A .github/workflows
-            git commit -m "chore: Rebase custom Alloy changes onto rewritten upstream"
+            git commit -m "chore: Rebase custom Alloy changes onto Grafana Alloy ${UPSTREAM_TAG}"
           fi
 
           # Keep this repository's workflows exactly, including deletion of any
@@ -177,6 +211,7 @@ jobs:
           PREVIOUS_UPSTREAM_SHA: ${{ steps.merge.outputs.previous_upstream_sha }}
           BEFORE_SHA: ${{ steps.merge.outputs.before_sha }}
           AFTER_SHA: ${{ steps.merge.outputs.after_sha }}
+          UPSTREAM_TAG: ${{ steps.resolve.outputs.upstream_tag }}
           UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
         run: |
           {
@@ -185,6 +220,7 @@ jobs:
             echo "- Changed: \`$CHANGED\`"
             echo "- Previous repository commit: \`$BEFORE_SHA\`"
             echo "- Previous Alloy base: \`$PREVIOUS_UPSTREAM_SHA\`"
+            echo "- Grafana Alloy tag: \`$UPSTREAM_TAG\`"
             echo "- Grafana Alloy commit: \`$UPSTREAM_SHA\`"
             echo "- Resulting repository commit: \`$AFTER_SHA\`"
           } >>"$GITHUB_STEP_SUMMARY"
