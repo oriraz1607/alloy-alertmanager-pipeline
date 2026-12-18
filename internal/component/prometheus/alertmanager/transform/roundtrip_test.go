@@ -120,3 +120,55 @@ func TestTrimmedStringLabelsDecodeRoundTrip(t *testing.T) {
 	require.Equal(t, original.Labels, restored.Labels)
 	require.Equal(t, original.StartsAt, restored.StartsAt)
 }
+
+func TestAllowedSpecialCharactersDecodeRoundTrip(t *testing.T) {
+	original := testAlert()
+	original.Labels = model.LabelSet{
+		"alert_name": `disk: almost, full { } " \ % /v1-test.!`,
+		"node_name":  "srv_01-eu.west/v1!",
+	}
+	original.Annotations = model.LabelSet{
+		"summary": "keep_annotations! @ $ {unchanged}",
+	}
+	original.GeneratorURL = "https://example.test/graph?expr=up%3D%3D0!"
+
+	var transformer alertpipeline.Transformer
+	_, err := New(component.Options{OnStateChange: func(exports component.Exports) {
+		transformer = exports.(Exports).Transformer
+	}}, Arguments{
+		Compact:                  true,
+		RemoveSpecialCharacters:  true,
+		AllowedSpecialCharacters: `_-./%:,{}\"`,
+		Template: `{
+  "labels": {{ to_json (to_string .Labels) }},
+  "annotations": {{ to_json .Annotations }},
+  "started": {{ to_json .StartsAt }},
+  "generator": {{ to_json .GeneratorURL }}
+}`,
+	})
+	require.NoError(t, err)
+
+	body, err := transformer.Transform(original)
+	require.NoError(t, err)
+
+	var decoder alertpipeline.Decoder
+	_, err = decode.New(component.Options{OnStateChange: func(exports component.Exports) {
+		decoder = exports.(decode.Exports).Decoder
+	}}, decode.Arguments{
+		LabelsFrom:      ".labels",
+		LabelsFormat:    "to_string",
+		AnnotationsFrom: ".annotations",
+		StartsAt:        ".started",
+		GeneratorURL:    ".generator",
+	})
+	require.NoError(t, err)
+
+	restored, err := decoder.Decode(body)
+	require.NoError(t, err)
+	require.Equal(t, model.LabelSet{
+		"alert_name": `disk:almost,full{}"\%/v1-test.`,
+		"node_name":  "srv_01-eu.west/v1",
+	}, restored.Labels)
+	require.Equal(t, original.Annotations, restored.Annotations)
+	require.Equal(t, original.GeneratorURL, restored.GeneratorURL)
+}

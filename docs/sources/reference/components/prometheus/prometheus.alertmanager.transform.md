@@ -35,7 +35,8 @@ You can use the following arguments with `prometheus.alertmanager.transform`:
 | Name       | Type     | Description                                              | Default | Required |
 | ---------- | -------- | -------------------------------------------------------- | ------- | -------- |
 | `remove_special_characters` | `bool` | Remove punctuation, symbols, and controls from label names and values before template evaluation. | `false` | no |
-| `compact`  | `bool`   | Remove insignificant whitespace from the rendered JSON.  | `false` | no       |
+| `allowed_special_characters` | `string` | Characters to keep in label names and values when `remove_special_characters` is `true`. | `""` | no |
+| `compact`  | `bool`   | Remove insignificant whitespace from the rendered JSON.  | `false` | no |
 | `template` | `string` | Go text template that must render one valid JSON value.   |         | yes      |
 
 The template receives the following fields:
@@ -254,3 +255,23 @@ for an alert starting at that time. The existing `labels_format = "to_string"`
 decoder reconstructs the cleaned map. Removed characters can't be recovered.
 Empty cleaned values are allowed; empty cleaned names or duplicate cleaned names
 reject the transformation instead of silently dropping labels.
+
+To preserve specific characters in `.Labels` names and values while stripping everything else, set `allowed_special_characters` alongside `remove_special_characters = true`:
+
+```alloy
+prometheus.alertmanager.transform "clean_labels_allowlist" {
+  compact                    = true
+  remove_special_characters  = true
+  allowed_special_characters = "_-./"
+  template = `{"labels":{{ to_json (to_string .Labels) }},"started":{{ to_json .StartsAt }}}`
+}
+```
+
+`allowed_special_characters` is treated as a set of Unicode runes applied uniformly to `.Labels` names and values.
+Setting `allowed_special_characters` to a non-empty string when `remove_special_characters` is `false`, or including any ASCII control character (`0x00`–`0x1F` or `0x7F`), fails configuration validation.
+With `allowed_special_characters = "_-./"`, `Alert_Name=Node_Down/v1.0!` becomes `{"labels":"{Alert_Name:Node_Down/v1.0,severity:critical}","started":"2026-09-07T14:00:00Z"}`.
+
+> **Note (L7 firewalls and encoding):**
+> - `to_string` still percent-escapes `%`, `,`, `:`, `{`, `}`, `\`, and `"` (`%25`, `%2C`, `%3A`, `%7B`, `%7D`, `%5C`, `%22`) after sanitization.
+> - `to_json` still escapes `<`, `>`, `&`, `"`, and `\` (for example, `\u003c`, `\u003e`, `\u0026`, `\"`, `\\`).
+> - Individual allowlisted characters can still combine into L7 WAF-triggering sequences (for example, `../`, `--`, `${...}`), and `.Annotations` and `.GeneratorURL` aren't sanitized.

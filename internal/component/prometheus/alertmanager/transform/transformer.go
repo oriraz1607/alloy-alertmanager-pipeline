@@ -28,13 +28,14 @@ type templateContext struct {
 }
 
 type templateTransformer struct {
-	debugDataPublisher      alertpipeline.DebugPublisher
-	logger                  *slog.Logger
-	id                      string
-	mut                     sync.RWMutex
-	template                *template.Template
-	compact                 bool
-	removeSpecialCharacters bool
+	debugDataPublisher       alertpipeline.DebugPublisher
+	logger                   *slog.Logger
+	id                       string
+	mut                      sync.RWMutex
+	template                 *template.Template
+	compact                  bool
+	removeSpecialCharacters  bool
+	allowedSpecialCharacters map[rune]struct{}
 }
 
 func (t *templateTransformer) String() string { return t.id + ".transformer" }
@@ -50,6 +51,7 @@ func (t *templateTransformer) Transform(alert alertpipeline.Alert) (output []byt
 	tmpl := t.template
 	compact := t.compact
 	removeSpecialCharacters := t.removeSpecialCharacters
+	allowedSpecialCharacters := t.allowedSpecialCharacters
 	t.mut.RUnlock()
 	if tmpl == nil {
 		return nil, fmt.Errorf("transformer is not configured")
@@ -64,7 +66,7 @@ func (t *templateTransformer) Transform(alert alertpipeline.Alert) (output []byt
 		SourceFingerprint: alert.SourceFingerprint,
 	}
 	if removeSpecialCharacters {
-		ctx.Labels, err = cleanLabels(ctx.Labels)
+		ctx.Labels, err = cleanLabels(ctx.Labels, allowedSpecialCharacters)
 		if err != nil {
 			return nil, err
 		}
@@ -88,12 +90,28 @@ func (t *templateTransformer) Transform(alert alertpipeline.Alert) (output []byt
 	return bytes.Clone(body), nil
 }
 
-func (t *templateTransformer) update(tmpl *template.Template, compact bool, removeSpecialCharacters bool) {
+func (t *templateTransformer) update(tmpl *template.Template, compact bool, removeSpecialCharacters bool, allowedSpecialCharacters string) {
+	var allowed map[rune]struct{}
+	if removeSpecialCharacters {
+		allowed = buildAllowedRunes(allowedSpecialCharacters)
+	}
 	t.mut.Lock()
 	t.template = tmpl
 	t.compact = compact
 	t.removeSpecialCharacters = removeSpecialCharacters
+	t.allowedSpecialCharacters = allowed
 	t.mut.Unlock()
+}
+
+func buildAllowedRunes(chars string) map[rune]struct{} {
+	if chars == "" {
+		return nil
+	}
+	allowed := make(map[rune]struct{}, len(chars))
+	for _, r := range chars {
+		allowed[r] = struct{}{}
+	}
+	return allowed
 }
 
 func compileTemplate(text string) (*template.Template, error) {
@@ -161,10 +179,13 @@ func labelMap(labels model.LabelSet) map[string]string {
 }
 
 // cleanLabels works on a copy so transforming does not change the source alert.
-func cleanLabels(labels map[string]string) (map[string]string, error) {
+func cleanLabels(labels map[string]string, allowed map[rune]struct{}) (map[string]string, error) {
 	clean := func(value string) string {
 		return strings.Map(func(r rune) rune {
 			if unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) {
+				return r
+			}
+			if _, ok := allowed[r]; ok {
 				return r
 			}
 			return -1

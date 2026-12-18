@@ -72,7 +72,7 @@ func TestCompactJSON(t *testing.T) {
 }`)
 	require.NoError(t, err)
 	transformer := &templateTransformer{id: "compact"}
-	transformer.update(tmpl, true, false)
+	transformer.update(tmpl, true, false, "")
 
 	body, err := transformer.Transform(testAlert())
 	require.NoError(t, err)
@@ -100,14 +100,14 @@ func TestTemplateReloadChangesSubsequentOutput(t *testing.T) {
 	transformer := &templateTransformer{id: "reload"}
 	first, err := compileTemplate(`{"name": {{ to_json .Labels.alertname }}}`)
 	require.NoError(t, err)
-	transformer.update(first, false, false)
+	transformer.update(first, false, false, "")
 	body, err := transformer.Transform(testAlert())
 	require.NoError(t, err)
 	require.JSONEq(t, `{"name":"HighCPU"}`, string(body))
 
 	second, err := compileTemplate(`{"priority": {{ to_json .Labels.severity }}}`)
 	require.NoError(t, err)
-	transformer.update(second, true, false)
+	transformer.update(second, true, false, "")
 	body, err = transformer.Transform(testAlert())
 	require.NoError(t, err)
 	require.Equal(t, `{"priority":"critical"}`, string(body))
@@ -118,7 +118,7 @@ func configuredTransformer(t *testing.T, text string) *templateTransformer {
 	tmpl, err := compileTemplate(text)
 	require.NoError(t, err)
 	transformer := &templateTransformer{id: "test"}
-	transformer.update(tmpl, false, false)
+	transformer.update(tmpl, false, false, "")
 	return transformer
 }
 
@@ -239,11 +239,307 @@ func TestRemoveSpecialCharacters(t *testing.T) {
 
 func TestCleanLabels(t *testing.T) {
 	labels := map[string]string{"custom_name": "a_b!@#$%^&*()-+=[]{}:;,./?\\\"'`~\n\t\x00 😀 שלום\u00a0世界\u2003e\u0301 123", "empty": "!!!"}
-	cleaned, err := cleanLabels(labels)
+	cleaned, err := cleanLabels(labels, nil)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"customname": "abשלום世界e\u0301123", "empty": ""}, cleaned)
 	for _, labels := range []map[string]string{{"!!!": "x"}, {"a_b": "x", "ab": "y"}} {
-		_, err := cleanLabels(labels)
+		_, err := cleanLabels(labels, nil)
 		require.Error(t, err)
 	}
+}
+
+func TestAllowedSpecialCharactersValidation(t *testing.T) {
+	t.Run("valid configurations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			hcl  string
+			want string
+		}{
+			{
+				name: "omitted with remove false",
+				hcl:  "template = `{}`\n",
+			},
+			{
+				name: "omitted with remove true",
+				hcl:  "template = `{}`\nremove_special_characters = true\n",
+			},
+			{
+				name: "empty string with remove false",
+				hcl:  "template = `{}`\nremove_special_characters = false\nallowed_special_characters = \"\"\n",
+			},
+			{
+				name: "empty string with remove true",
+				hcl:  "template = `{}`\nremove_special_characters = true\nallowed_special_characters = \"\"\n",
+			},
+			{
+				name: "ascii allowlist",
+				hcl:  "template = `{}`\nremove_special_characters = true\nallowed_special_characters = \"_-./\"\n",
+				want: "_-./",
+			},
+			{
+				name: "unicode and space allowlist",
+				hcl:  "template = `{}`\nremove_special_characters = true\nallowed_special_characters = \" _—•😀\"\n",
+				want: " _—•😀",
+			},
+			{
+				name: "printable ascii boundaries",
+				hcl:  "template = `{}`\nremove_special_characters = true\nallowed_special_characters = \" ~\"\n",
+				want: " ~",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var args Arguments
+				require.NoError(t, syntax.Unmarshal([]byte(tc.hcl), &args))
+				require.Equal(t, tc.want, args.AllowedSpecialCharacters)
+				require.NoError(t, args.Validate())
+				_, err := New(component.Options{OnStateChange: func(component.Exports) {}}, args)
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("non-empty allowlist with remove_special_characters false", func(t *testing.T) {
+		var args Arguments
+		err := syntax.Unmarshal([]byte("template = `{}`\nallowed_special_characters = \"_-\"\n"), &args)
+		require.ErrorContains(t, err, "allowed_special_characters requires remove_special_characters to be true")
+
+		args = Arguments{Template: `{}`, RemoveSpecialCharacters: false, AllowedSpecialCharacters: "_"}
+		require.ErrorContains(t, args.Validate(), "allowed_special_characters requires remove_special_characters to be true")
+		_, err = New(component.Options{OnStateChange: func(component.Exports) {}}, args)
+		require.ErrorContains(t, err, "allowed_special_characters requires remove_special_characters to be true")
+	})
+
+	t.Run("ascii control characters rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			chars string
+		}{
+			{name: "nul 0x00", chars: "_\x00-"},
+			{name: "tab 0x09", chars: "_\t-"},
+			{name: "lf 0x0A", chars: "_\n-"},
+			{name: "cr 0x0D", chars: "_\r-"},
+			{name: "us 0x1F", chars: "_\x1f-"},
+			{name: "del 0x7F", chars: "_\x7f-"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				args := Arguments{Template: `{}`, RemoveSpecialCharacters: true, AllowedSpecialCharacters: tc.chars}
+				err := args.Validate()
+				require.ErrorContains(t, err, "ASCII control character")
+				_, err = New(component.Options{OnStateChange: func(component.Exports) {}}, args)
+				require.ErrorContains(t, err, "ASCII control character")
+			})
+		}
+
+		for _, hcl := range []string{
+			"template = `{}`\nremove_special_characters = true\nallowed_special_characters = \"_\\n-\"\n",
+			"template = `{}`\nremove_special_characters = true\nallowed_special_characters = \"_\\t-\"\n",
+		} {
+			var args Arguments
+			err := syntax.Unmarshal([]byte(hcl), &args)
+			require.ErrorContains(t, err, "ASCII control character")
+		}
+	})
+}
+
+func TestCleanLabelsWithAllowedSpecialCharacters(t *testing.T) {
+	require.Nil(t, buildAllowedRunes(""))
+
+	labels := map[string]string{
+		"custom_name-1.0/v2!": "a_b-c.d/e!@#\n\t\x00 😀—• שלום\u00a0世界e\u0301 123",
+		"empty":               "!!!",
+	}
+
+	cleanedNil, err := cleanLabels(labels, nil)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"customname10v2": "abcdeשלום世界e\u0301123",
+		"empty":          "",
+	}, cleanedNil)
+
+	allowedASCII := buildAllowedRunes("_-./")
+	cleanedASCII, err := cleanLabels(labels, allowedASCII)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"custom_name-1.0/v2": "a_b-c.d/eשלום世界e\u0301123",
+		"empty":              "",
+	}, cleanedASCII)
+
+	allowedUnicode := buildAllowedRunes("_-./—•😀")
+	cleanedUnicode, err := cleanLabels(labels, allowedUnicode)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"custom_name-1.0/v2": "a_b-c.d/e😀—•שלום世界e\u0301123",
+		"empty":              "",
+	}, cleanedUnicode)
+
+	deduped := buildAllowedRunes("__--..——")
+	require.Len(t, deduped, 4)
+	cleanedDeduped, err := cleanLabels(map[string]string{"a_b-c.d—e!": "x_y-z.w—!"}, deduped)
+	require.NoError(t, err)
+	cleanedSingle, err := cleanLabels(map[string]string{"a_b-c.d—e!": "x_y-z.w—!"}, buildAllowedRunes("_-.—"))
+	require.NoError(t, err)
+	require.Equal(t, cleanedSingle, cleanedDeduped)
+
+	_, err = cleanLabels(map[string]string{"!!!": "x"}, allowedASCII)
+	require.ErrorContains(t, err, "empty label name")
+
+	_, err = cleanLabels(map[string]string{"a!b": "x", "a?b": "y"}, allowedASCII)
+	require.ErrorContains(t, err, "duplicate label name")
+
+	nonColliding, err := cleanLabels(map[string]string{"a_b": "x", "ab": "y"}, buildAllowedRunes("_"))
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"a_b": "x", "ab": "y"}, nonColliding)
+}
+
+func TestAllowedSpecialCharactersTransform(t *testing.T) {
+	t.Run("sanitizes labels only and keeps annotations and original alert untouched", func(t *testing.T) {
+		var args Arguments
+		hcl := "template = `{\"labels\":{{ to_json .Labels }},\"annotations\":{{ to_json .Annotations }},\"generator\":{{ to_json .GeneratorURL }}}`\n" +
+			"compact = true\n" +
+			"remove_special_characters = true\n" +
+			"allowed_special_characters = \"_-./\"\n"
+		require.NoError(t, syntax.Unmarshal([]byte(hcl), &args))
+
+		var transformer alertpipeline.Transformer
+		_, err := New(component.Options{OnStateChange: func(exports component.Exports) { transformer = exports.(Exports).Transformer }}, args)
+		require.NoError(t, err)
+
+		alert := testAlert()
+		alert.Labels = model.LabelSet{
+			"alert_name":  "Node_Down-01/east.prod!",
+			"pod-id.name": "web/api_01?#",
+		}
+		alert.Annotations = model.LabelSet{
+			"summary": "disk_full! @ 95%: /var/log",
+		}
+		alert.GeneratorURL = "https://example.test/graph?g0.expr=up%3D%3D0!"
+		original := alert.Clone()
+
+		body, err := transformer.Transform(alert)
+		require.NoError(t, err)
+		require.Equal(t, original, alert)
+
+		var got struct {
+			Labels      map[string]string `json:"labels"`
+			Annotations map[string]string `json:"annotations"`
+			Generator   string            `json:"generator"`
+		}
+		require.NoError(t, json.Unmarshal(body, &got))
+		require.Equal(t, map[string]string{
+			"alert_name":  "Node_Down-01/east.prod",
+			"pod-id.name": "web/api_01",
+		}, got.Labels)
+		require.Equal(t, map[string]string{
+			"summary": "disk_full! @ 95%: /var/log",
+		}, got.Annotations)
+		require.Equal(t, "https://example.test/graph?g0.expr=up%3D%3D0!", got.Generator)
+	})
+
+	t.Run("to_string percent-escapes allowlisted reserved characters", func(t *testing.T) {
+		var args Arguments
+		hcl := "template = `{\"labels\":{{ to_json (to_string .Labels) }}}`\n" +
+			"compact = true\n" +
+			"remove_special_characters = true\n" +
+			"allowed_special_characters = \"_%:,{}\\\\\\\"\"\n"
+		require.NoError(t, syntax.Unmarshal([]byte(hcl), &args))
+
+		var transformer alertpipeline.Transformer
+		_, err := New(component.Options{OnStateChange: func(exports component.Exports) { transformer = exports.(Exports).Transformer }}, args)
+		require.NoError(t, err)
+
+		alert := testAlert()
+		alert.Labels = model.LabelSet{
+			"k_1": `a%b,c:d{e}f\g"h!`,
+		}
+		body, err := transformer.Transform(alert)
+		require.NoError(t, err)
+
+		var wire map[string]string
+		require.NoError(t, json.Unmarshal(body, &wire))
+		require.Equal(t, `{k_1:a%25b%2Cc%3Ad%7Be%7Df%5Cg%22h}`, wire["labels"])
+
+		decoded, err := alertpipeline.LabelsFromString(wire["labels"])
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"k_1": `a%b,c:d{e}f\g"h`}, decoded)
+	})
+
+	t.Run("to_json escapes allowlisted HTML and JSON characters", func(t *testing.T) {
+		var args Arguments
+		hcl := "template = `{\"labels\":{{ to_json .Labels }}}`\n" +
+			"compact = true\n" +
+			"remove_special_characters = true\n" +
+			"allowed_special_characters = \"<>&\\\"\\\\\"\n"
+		require.NoError(t, syntax.Unmarshal([]byte(hcl), &args))
+
+		var transformer alertpipeline.Transformer
+		_, err := New(component.Options{OnStateChange: func(exports component.Exports) { transformer = exports.(Exports).Transformer }}, args)
+		require.NoError(t, err)
+
+		alert := testAlert()
+		alert.Labels = model.LabelSet{
+			"msg": `<script>&"a\b!`,
+		}
+		body, err := transformer.Transform(alert)
+		require.NoError(t, err)
+		require.Equal(t, `{"labels":{"msg":"\u003cscript\u003e\u0026\"a\\b"}}`, string(body))
+
+		var wire struct {
+			Labels map[string]string `json:"labels"`
+		}
+		require.NoError(t, json.Unmarshal(body, &wire))
+		require.Equal(t, map[string]string{"msg": `<script>&"a\b`}, wire.Labels)
+	})
+
+	t.Run("dynamic config reload via Update", func(t *testing.T) {
+		args := Arguments{
+			Template:                 `{"labels":{{ to_json .Labels }}}`,
+			Compact:                  true,
+			RemoveSpecialCharacters:  true,
+			AllowedSpecialCharacters: "_-",
+		}
+		var transformer alertpipeline.Transformer
+		c, err := New(component.Options{OnStateChange: func(exports component.Exports) { transformer = exports.(Exports).Transformer }}, args)
+		require.NoError(t, err)
+
+		alert := testAlert()
+		alert.Labels = model.LabelSet{"k_1": "a_b-c.d!"}
+
+		transform := func() string {
+			body, err := transformer.Transform(alert)
+			require.NoError(t, err)
+			return string(body)
+		}
+
+		require.Equal(t, `{"labels":{"k_1":"a_b-cd"}}`, transform())
+
+		args.AllowedSpecialCharacters = "."
+		require.NoError(t, c.Update(args))
+		require.Equal(t, `{"labels":{"k1":"abc.d"}}`, transform())
+
+		args.AllowedSpecialCharacters = ""
+		require.NoError(t, c.Update(args))
+		require.Equal(t, `{"labels":{"k1":"abcd"}}`, transform())
+
+		// Invalid reload keeps previous working configuration intact.
+		require.Error(t, c.Update(Arguments{
+			Template:                 args.Template,
+			Compact:                  true,
+			RemoveSpecialCharacters:  false,
+			AllowedSpecialCharacters: "_",
+		}))
+		require.Equal(t, `{"labels":{"k1":"abcd"}}`, transform())
+
+		require.Error(t, c.Update(Arguments{
+			Template:                 args.Template,
+			Compact:                  true,
+			RemoveSpecialCharacters:  true,
+			AllowedSpecialCharacters: "_\n",
+		}))
+		require.Equal(t, `{"labels":{"k1":"abcd"}}`, transform())
+
+		args.RemoveSpecialCharacters = false
+		args.AllowedSpecialCharacters = ""
+		require.NoError(t, c.Update(args))
+		require.Equal(t, `{"labels":{"k_1":"a_b-c.d!"}}`, transform())
+	})
 }
